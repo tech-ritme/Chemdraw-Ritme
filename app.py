@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import uuid
@@ -11,19 +12,40 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 app = FastAPI(
     title="ChemDraw Dust MCP bridge",
-    version="0.1.1",
+    version="0.1.2",
 )
 
 
-DUST_TOKEN = os.environ.get("DUST_MCP_BEARER_TOKEN", "").strip()
-RUNNER_TOKEN = os.environ.get("RUNNER_TOKEN", "").strip()
+def normalize_token(value: str | None) -> str:
+    if value is None:
+        return ""
+
+    value = value.strip()
+
+    if len(value) >= 2:
+        if value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1].strip()
+
+    return value
+
+
+DUST_TOKEN = normalize_token(
+    os.environ.get("DUST_MCP_BEARER_TOKEN", "")
+)
+
+RUNNER_TOKEN = normalize_token(
+    os.environ.get("RUNNER_TOKEN", "")
+)
 
 
 class RunnerHub:
     def __init__(self) -> None:
         self.websocket: WebSocket | None = None
         self.lock = asyncio.Lock()
-        self.pending: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self.pending: dict[
+            str,
+            asyncio.Queue[dict[str, Any]],
+        ] = {}
 
     async def attach(self, websocket: WebSocket) -> None:
         async with self.lock:
@@ -32,6 +54,7 @@ class RunnerHub:
                     code=1012,
                     reason="replaced by a newer runner",
                 )
+
             self.websocket = websocket
 
     async def detach(self, websocket: WebSocket) -> None:
@@ -53,6 +76,7 @@ class RunnerHub:
 
             request_id = message["id"]
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
             self.pending[request_id] = queue
 
             try:
@@ -85,28 +109,46 @@ class RunnerHub:
 hub = RunnerHub()
 
 
-def bearer_ok(value: str | None, expected: str) -> bool:
-    if not expected or value is None:
+def bearer_ok(
+    value: str | None,
+    expected: str,
+) -> bool:
+    if not expected or not value:
         return False
 
-    return value.strip() == f"Bearer {expected}"
+    parts = value.strip().split(None, 1)
+
+    if len(parts) != 2:
+        return False
+
+    scheme, provided_token = parts
+
+    return (
+        scheme.lower() == "bearer"
+        and normalize_token(provided_token) == expected
+    )
 
 
 def request_is_authorized(request: Request) -> bool:
     authorization = request.headers.get("authorization")
     custom_token = request.headers.get("x-mcp-token")
 
-    bearer_valid = bearer_ok(authorization, DUST_TOKEN)
+    bearer_valid = bearer_ok(
+        authorization,
+        DUST_TOKEN,
+    )
+
     custom_header_valid = (
         bool(DUST_TOKEN)
-        and custom_token is not None
-        and custom_token.strip() == DUST_TOKEN
+        and normalize_token(custom_token) == DUST_TOKEN
     )
 
     return bearer_valid or custom_header_valid
 
 
-def filtered_headers(headers: dict[str, str]) -> dict[str, str]:
+def filtered_headers(
+    headers: dict[str, str],
+) -> dict[str, str]:
     excluded = {
         "host",
         "content-length",
@@ -133,16 +175,28 @@ async def root() -> dict[str, Any]:
 
 @app.get("/health")
 async def health() -> dict[str, Any]:
+    fingerprint = ""
+
+    if DUST_TOKEN:
+        fingerprint = hashlib.sha256(
+            DUST_TOKEN.encode("utf-8")
+        ).hexdigest()[:12]
+
     return {
         "ok": True,
         "runner_connected": hub.websocket is not None,
         "auth_configured": bool(DUST_TOKEN),
+        "auth_fingerprint": fingerprint,
     }
 
 
 @app.websocket("/runner")
-async def runner_socket(websocket: WebSocket) -> None:
-    token = (websocket.query_params.get("token") or "").strip()
+async def runner_socket(
+    websocket: WebSocket,
+) -> None:
+    token = normalize_token(
+        websocket.query_params.get("token")
+    )
 
     if not RUNNER_TOKEN or token != RUNNER_TOKEN:
         await websocket.close(
@@ -190,7 +244,9 @@ async def proxy_request(request: Request):
         "method": request.method,
         "path": request.url.path,
         "query": request.url.query,
-        "headers": filtered_headers(dict(request.headers)),
+        "headers": filtered_headers(
+            dict(request.headers)
+        ),
         "body_b64": base64.b64encode(body).decode("ascii"),
     }
 
@@ -232,7 +288,9 @@ async def proxy_request(request: Request):
     first_body = b""
 
     if first.get("body_b64"):
-        first_body = base64.b64decode(first["body_b64"])
+        first_body = base64.b64decode(
+            first["body_b64"]
+        )
 
     done = bool(first.get("done", False))
 
@@ -250,8 +308,11 @@ async def proxy_request(request: Request):
 
                 if item_type == "chunk":
                     body_b64 = item.get("body_b64", "")
+
                     if body_b64:
-                        yield base64.b64decode(body_b64)
+                        yield base64.b64decode(
+                            body_b64
+                        )
 
                 elif item_type == "done":
                     return
@@ -267,12 +328,16 @@ async def proxy_request(request: Request):
         finally:
             hub.finish(request_id)
 
-    response_content_type = response_headers.get("content-type")
+    response_content_type = response_headers.get(
+        "content-type"
+    )
 
     return StreamingResponse(
         stream_response(),
         status_code=status,
-        headers=filtered_headers(response_headers),
+        headers=filtered_headers(
+            response_headers
+        ),
         media_type=(
             None
             if response_content_type
@@ -283,7 +348,12 @@ async def proxy_request(request: Request):
 
 @app.api_route(
     "/mcp",
-    methods=["GET", "POST", "DELETE", "OPTIONS"],
+    methods=[
+        "GET",
+        "POST",
+        "DELETE",
+        "OPTIONS",
+    ],
 )
 async def mcp_proxy(request: Request):
     return await proxy_request(request)
