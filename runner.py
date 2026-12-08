@@ -9,10 +9,12 @@ import websockets
 
 GATEWAY_URL = os.environ["RAILWAY_GATEWAY_URL"].rstrip("/")
 RUNNER_TOKEN = os.environ["RUNNER_TOKEN"]
+
 LOCAL_MCP_URL = os.environ.get(
     "LOCAL_MCP_URL",
     "http://127.0.0.1:8029/mcp",
 )
+
 LOCAL_MCP_API_KEY = os.environ["LOCAL_MCP_API_KEY"]
 
 
@@ -47,6 +49,8 @@ async def forward_request(
     headers.pop("content-length", None)
     headers.pop("origin", None)
 
+    # Dust's Authorization header must not be sent to the local server.
+    # The local ChemDraw MCP server uses its own local API key.
     headers["authorization"] = (
         f"Bearer {LOCAL_MCP_API_KEY}"
     )
@@ -67,8 +71,9 @@ async def forward_request(
             ) as response:
                 response_headers = dict(response.headers)
 
-                # Important : transmettre immédiatement le statut et
-                # les headers, avant d'attendre le premier chunk.
+                # Send the HTTP status and headers immediately.
+                # This prevents Dust from timing out while waiting
+                # for the first response chunk.
                 await websocket.send(
                     json.dumps(
                         {
@@ -154,6 +159,7 @@ async def main() -> None:
                 "Retrying in 5 seconds...",
                 flush=True,
             )
+
             await asyncio.sleep(5)
 
 
