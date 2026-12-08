@@ -97,7 +97,13 @@ async def runner_socket(websocket: WebSocket) -> None:
 
 
 async def proxy_request(request: Request):
-    if not bearer_ok(request.headers.get("authorization"), DUST_TOKEN):
+    authorization = request.headers.get("authorization")
+custom_token = request.headers.get("x-mcp-token")
+
+if not (
+    bearer_ok(authorization, DUST_TOKEN)
+    or (DUST_TOKEN and custom_token == DUST_TOKEN)
+):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
     request_id = str(uuid.uuid4())
